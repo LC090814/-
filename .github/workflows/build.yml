@@ -1,4 +1,4 @@
-name: Build SideStore IPAs
+name: Build SideStore IPAs (Fast Linux)
 
 on:
   push:
@@ -6,20 +6,351 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-ios:
-    name: Build Watchman & MidnightCall IPAs
-    runs-on: macos-latest
+  build-ios-linux:
+    name: Build Watchman & MidnightCall IPAs (Linux Zero-Queue)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build both iPad Pro IPAs
+      - name: Install Linux prerequisites & Theos iOS toolchain
         run: |
-          tr -d '\r' < build_ipas.sh > ./_run_build_ipas.sh
-          chmod +x ./_run_build_ipas.sh
-          bash ./_run_build_ipas.sh
-          rm -f ./_run_build_ipas.sh
+          sudo apt-get update
+          sudo apt-get install -y curl git build-essential unzip zip xz-utils perl imagemagick ldid || sudo apt-get install -y curl git build-essential unzip zip xz-utils perl imagemagick
+          export THEOS="$RUNNER_TEMP/theos"
+          mkdir -p "$THEOS"
+          CI=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          if ! ls -d "$THEOS/sdks"/iPhoneOS*.sdk >/dev/null 2>&1; then
+            echo "Downloading iPhoneOS SDKs..."
+            curl -fsSL -o /tmp/sdks.tar.gz https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
+            mkdir -p /tmp/sdks_extract "$THEOS/sdks"
+            tar -xzf /tmp/sdks.tar.gz -C /tmp/sdks_extract
+            cp -R /tmp/sdks_extract/sdks-master/iPhoneOS*.sdk "$THEOS/sdks/"
+          fi
+          ls -la "$THEOS/sdks"
+
+      - name: Cross-compile both native iPadOS IPAs
+        run: |
+          set -euo pipefail
+          export THEOS="$RUNNER_TEMP/theos"
+          CLANG_BIN="$(find "$THEOS/toolchain" -type f -name clang | head -n 1)"
+          TOOLCHAIN_BIN_DIR="$(dirname "$CLANG_BIN")"
+          export PATH="$TOOLCHAIN_BIN_DIR:$THEOS/bin:$PATH"
+          LDID_BIN="$(command -v ldid || find "$THEOS" -type f -name ldid | head -n 1)"
+          SDK_PATH="$(ls -d "$THEOS/sdks"/iPhoneOS*.sdk | sort -V | tail -n 1)"
+          echo "Using clang: $CLANG_BIN"
+          echo "Using ldid:  $LDID_BIN"
+          echo "Using SDK:   $SDK_PATH"
+
+          OUT_DIR="$GITHUB_WORKSPACE/dist_ipa"
+          mkdir -p "$OUT_DIR"
+
+          cat << 'EOF_OBJC' > /tmp/AppShell.m
+          #import <UIKit/UIKit.h>
+          #import <WebKit/WebKit.h>
+          #import <AVFoundation/AVFoundation.h>
+
+          @interface SaveBridge : NSObject <WKScriptMessageHandler>
+          @property (nonatomic, strong) NSURL *saveURL;
+          - (instancetype)initWithSaveURL:(NSURL *)url;
+          - (void)installScriptInto:(WKUserContentController *)ucc;
+          @end
+
+          @implementation SaveBridge
+          - (instancetype)initWithSaveURL:(NSURL *)url {
+              if ((self = [super init])) { _saveURL = url; }
+              return self;
+          }
+          - (NSString *)loadInitialBase64 {
+              NSData *data = [NSData dataWithContentsOfURL:self.saveURL];
+              if (!data) return @"";
+              id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+              if (![obj isKindOfClass:[NSDictionary class]]) return @"";
+              return [data base64EncodedStringWithOptions:0];
+          }
+          + (NSString *)makeBootstrapJS:(NSString *)b64 {
+              NSString *tpl =
+              @"(function(){"
+               "var b64='__B64__',mem={};"
+               "if(b64.length>0){try{var bin=atob(b64),bytes=new Uint8Array(bin.length);"
+               "for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);"
+               "var parsed=JSON.parse(new TextDecoder('utf-8').decode(bytes));"
+               "if(parsed&&typeof parsed==='object')mem=parsed;}catch(e){mem={};}}"
+               "try{var o=window.localStorage;if(o){for(var j=0;j<o.length;j++){var k=o.key(j);"
+               "if(k&&k!=='__ipad_ls_probe__'&&!Object.prototype.hasOwnProperty.call(mem,k)){"
+               "var v=o.getItem(k);if(v!==null)mem[k]=v;}}}}catch(e){}"
+               "function flush(){try{if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.nativeSave){"
+               "var c={};Object.keys(mem).forEach(function(k){if(k!=='__ipad_ls_probe__')c[k]=mem[k];});"
+               "window.webkit.messageHandlers.nativeSave.postMessage(JSON.stringify(c));}}catch(e){}}"
+               "var bs={"
+               "get length(){return Object.keys(mem).length;},"
+               "key:function(n){var ks=Object.keys(mem);return(n>=0&&n<ks.length)?ks[n]:null;},"
+               "getItem:function(k){var s=String(k);return Object.prototype.hasOwnProperty.call(mem,s)?mem[s]:null;},"
+               "setItem:function(k,v){var s=String(k);mem[s]=String(v);if(s!=='__ipad_ls_probe__')flush();},"
+               "removeItem:function(k){var s=String(k);delete mem[s];if(s!=='__ipad_ls_probe__')flush();},"
+               "clear:function(){mem={};flush();}"
+               "};"
+               "try{Object.defineProperty(window,'localStorage',{configurable:true,enumerable:true,get:function(){return bs;}});}catch(e){}"
+               "})();";
+              return [tpl stringByReplacingOccurrencesOfString:@"__B64__" withString:(b64 ?: @"")];
+          }
+          - (void)installScriptInto:(WKUserContentController *)ucc {
+              [ucc removeAllUserScripts];
+              NSString *js = [SaveBridge makeBootstrapJS:[self loadInitialBase64]];
+              WKUserScript *script = [[WKUserScript alloc] initWithSource:js
+                                                            injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                         forMainFrameOnly:YES];
+              [ucc addUserScript:script];
+          }
+          - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
+              if (![message.name isEqualToString:@"nativeSave"] || ![message.body isKindOfClass:[NSString class]]) return;
+              NSData *data = [(NSString *)message.body dataUsingEncoding:NSUTF8StringEncoding];
+              if (!data) return;
+              id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+              if (![obj isKindOfClass:[NSDictionary class]]) return;
+              [data writeToURL:self.saveURL options:NSDataWritingAtomic error:nil];
+              [self installScriptInto:ucc];
+          }
+          @end
+
+          @interface FullscreenWebView : WKWebView
+          @end
+          @implementation FullscreenWebView
+          - (UIEdgeInsets)safeAreaInsets { return UIEdgeInsetsZero; }
+          @end
+
+          @interface GameViewController : UIViewController <WKNavigationDelegate>
+          @property (nonatomic, strong) FullscreenWebView *webView;
+          @property (nonatomic, strong) SaveBridge *saveBridge;
+          @end
+
+          @implementation GameViewController
+          - (BOOL)prefersStatusBarHidden { return YES; }
+          - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+          - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeTop | UIRectEdgeBottom; }
+          - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              UIColor *bg = [UIColor colorWithRed:5.0/255.0 green:8.0/255.0 blue:11.0/255.0 alpha:1.0];
+              self.view.backgroundColor = bg;
+
+              NSURL *docs = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+              NSURL *saveURL = [docs URLByAppendingPathComponent:@"lantern_save.json"];
+              self.saveBridge = [[SaveBridge alloc] initWithSaveURL:saveURL];
+
+              WKUserContentController *ucc = [[WKUserContentController alloc] init];
+              [ucc addScriptMessageHandler:self.saveBridge name:@"nativeSave"];
+              [self.saveBridge installScriptInto:ucc];
+
+              WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+              cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+              cfg.userContentController = ucc;
+              cfg.allowsInlineMediaPlayback = YES;
+              cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+
+              self.webView = [[FullscreenWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
+              self.webView.translatesAutoresizingMaskIntoConstraints = NO;
+              self.webView.navigationDelegate = self;
+              self.webView.opaque = NO;
+              self.webView.backgroundColor = bg;
+              self.webView.scrollView.backgroundColor = bg;
+              self.webView.scrollView.bounces = NO;
+              self.webView.scrollView.alwaysBounceVertical = NO;
+              self.webView.scrollView.alwaysBounceHorizontal = NO;
+              self.webView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+              self.webView.allowsLinkPreview = NO;
+              self.webView.allowsBackForwardNavigationGestures = NO;
+
+              [self.view addSubview:self.webView];
+              [NSLayoutConstraint activateConstraints:@[
+                  [self.webView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+                  [self.webView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+                  [self.webView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+                  [self.webView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
+              ]];
+              [self loadGame];
+          }
+
+          - (void)loadGame {
+              NSURL *url = [[NSBundle mainBundle] URLForResource:@"index" withExtension:@"html"];
+              if (url) {
+                  [self.webView loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
+              }
+          }
+
+          - (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv {
+              [self.saveBridge installScriptInto:wv.configuration.userContentController];
+              [self loadGame];
+          }
+          @end
+
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property (nonatomic, strong) UIWindow *window;
+          @end
+
+          @implementation AppDelegate
+          - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+              [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+                                               withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                                                     error:nil];
+              [[AVAudioSession sharedInstance] setActive:YES error:nil];
+
+              self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+              self.window.backgroundColor = [UIColor colorWithRed:5.0/255.0 green:8.0/255.0 blue:11.0/255.0 alpha:1.0];
+              self.window.rootViewController = [[GameViewController alloc] init];
+              [self.window makeKeyAndVisible];
+              return YES;
+          }
+          - (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
+              return UIInterfaceOrientationMaskLandscape;
+          }
+          @end
+
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+              }
+          }
+          EOF_OBJC
+
+          build_linux_ipa() {
+            local target_name="$1"
+            local bundle_id="$2"
+            local display_name="$3"
+            local icon_png="$4"
+            local gz_prefix="$5"
+            local out_ipa="$6"
+
+            local stage="/tmp/stage_${target_name}"
+            local app_dir="$stage/Payload/${target_name}.app"
+            rm -rf "$stage"
+            mkdir -p "$app_dir"
+
+            "$CLANG_BIN" \
+              -B"$TOOLCHAIN_BIN_DIR" \
+              -target arm64-apple-ios14.0 \
+              -isysroot "$SDK_PATH" \
+              -fobjc-arc -O2 \
+              -framework UIKit -framework WebKit -framework AVFoundation -framework Foundation -framework CoreGraphics \
+              /tmp/AppShell.m \
+              -o "$app_dir/${target_name}"
+            chmod +x "$app_dir/${target_name}"
+
+            cat "$GITHUB_WORKSPACE/${gz_prefix}".part* | gunzip > "$app_dir/index.html"
+            printf "APPL????" > "$app_dir/PkgInfo"
+
+            convert "$GITHUB_WORKSPACE/$icon_png" -resize 120x120 "$app_dir/AppIcon60x60@2x.png"
+            convert "$GITHUB_WORKSPACE/$icon_png" -resize 180x180 "$app_dir/AppIcon60x60@3x.png"
+            convert "$GITHUB_WORKSPACE/$icon_png" -resize 76x76   "$app_dir/AppIcon76x76~ipad.png"
+            convert "$GITHUB_WORKSPACE/$icon_png" -resize 152x152 "$app_dir/AppIcon76x76@2x~ipad.png"
+            convert "$GITHUB_WORKSPACE/$icon_png" -resize 167x167 "$app_dir/AppIcon83.5x83.5@2x~ipad.png"
+
+            cat << EOF_PLIST > "$app_dir/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>zh_CN</string>
+              <key>CFBundleDisplayName</key>
+              <string>${display_name}</string>
+              <key>CFBundleExecutable</key>
+              <string>${target_name}</string>
+              <key>CFBundleIdentifier</key>
+              <string>${bundle_id}</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>${display_name}</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSRequiresIPhoneOS</key>
+              <true/>
+              <key>MinimumOSVersion</key>
+              <string>14.0</string>
+              <key>UIDeviceFamily</key>
+              <array>
+                  <integer>1</integer>
+                  <integer>2</integer>
+              </array>
+              <key>CFBundleIcons</key>
+              <dict>
+                  <key>CFBundlePrimaryIcon</key>
+                  <dict>
+                      <key>CFBundleIconFiles</key>
+                      <array>
+                          <string>AppIcon60x60</string>
+                      </array>
+                      <key>UIPrerenderedIcon</key>
+                      <true/>
+                  </dict>
+              </dict>
+              <key>CFBundleIcons~ipad</key>
+              <dict>
+                  <key>CFBundlePrimaryIcon</key>
+                  <dict>
+                      <key>CFBundleIconFiles</key>
+                      <array>
+                          <string>AppIcon60x60</string>
+                          <string>AppIcon76x76</string>
+                          <string>AppIcon83.5x83.5</string>
+                      </array>
+                      <key>UIPrerenderedIcon</key>
+                      <true/>
+                  </dict>
+              </dict>
+              <key>UIFileSharingEnabled</key>
+              <true/>
+              <key>UILaunchScreen</key>
+              <dict/>
+              <key>UIRequiresFullScreen</key>
+              <true/>
+              <key>UIStatusBarHidden</key>
+              <true/>
+              <key>UIViewControllerBasedStatusBarAppearance</key>
+              <true/>
+              <key>UISupportedInterfaceOrientations</key>
+              <array>
+                  <string>UIInterfaceOrientationLandscapeLeft</string>
+                  <string>UIInterfaceOrientationLandscapeRight</string>
+              </array>
+              <key>UISupportedInterfaceOrientations~ipad</key>
+              <array>
+                  <string>UIInterfaceOrientationLandscapeLeft</string>
+                  <string>UIInterfaceOrientationLandscapeRight</string>
+              </array>
+          </dict>
+          </plist>
+          EOF_PLIST
+
+            sed -i 's/^[[:space:]]*<?xml/<?xml/' "$app_dir/Info.plist"
+            "$LDID_BIN" -S "$app_dir/${target_name}"
+
+            (cd "$stage" && zip -qry "$OUT_DIR/$out_ipa" Payload)
+            ls -lh "$OUT_DIR/$out_ipa"
+          }
+
+          build_linux_ipa \
+            "LastLanternWatchman" \
+            "com.lastlantern.watchman" \
+            "守夜人档案" \
+            "icon_watchman.png" \
+            "watchman.html.gz" \
+            "LastLantern-Watchman.ipa"
+
+          build_linux_ipa \
+            "LastLanternMidnight" \
+            "com.lastlantern.midnightcall" \
+            "零点来电" \
+            "icon_radio.png" \
+            "radio.html.gz" \
+            "LastLantern-MidnightCall.ipa"
 
       - name: Upload Watchman IPA (守夜人档案)
         uses: actions/upload-artifact@v4
