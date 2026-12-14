@@ -1,0 +1,36 @@
+name: Build SideStore IPAs
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build Watchman & MidnightCall IPAs
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build both iPad Pro IPAs
+        run: |
+          tr -d '\r' < build_ipas.sh > ./_run_build_ipas.sh
+          chmod +x ./_run_build_ipas.sh
+          bash ./_run_build_ipas.sh
+          rm -f ./_run_build_ipas.sh
+
+      - name: Upload Watchman IPA (守夜人档案)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Watchman-IPA
+          path: dist_ipa/LastLantern-Watchman.ipa
+          if-no-files-found: error
+
+      - name: Upload MidnightCall IPA (零点来电)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MidnightCall-IPA
+          path: dist_ipa/LastLantern-MidnightCall.ipa
+          if-no-files-found: error
